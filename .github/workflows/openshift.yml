@@ -66,12 +66,20 @@ env:
   # 🖊️ EDIT to specify custom tags for the container image, or default tags will be generated below.
   IMAGE_TAGS: ""
 
+  # === PVC SETTINGS ===
+  # 🖊️ Requested size of the PVC
+  PVC_SIZE: "1Gi"
+  # 🖊️ StorageClass name; leave blank to use cluster default
+  PVC_STORAGE_CLASS: ""
+  # 🖊️ Container mount path for the PVC
+  PVC_MOUNT_PATH: "/srv/data"
+
 on:
   # https://docs.github.com/en/actions/reference/events-that-trigger-workflows
   workflow_dispatch:
   push:
     # Edit to the branch(es) you want to build and deploy on each push.
-    branches: [ "main" ]
+    branches: [ "with_pvc" ]
 
 jobs:
   # 🖊️ EDIT if you want to run vulnerability check on your project before deploying
@@ -207,6 +215,35 @@ jobs:
         insecure_skip_tls_verify: true
         namespace: ${{ env.OPENSHIFT_NAMESPACE }}
 
+    # === CREATE PVC ===
+    - name: Create PVC (if it does not exist)
+      run: |
+        # Derive PVC name from APP_NAME
+        PVC_NAME="${APP_NAME}-data-pvc"
+
+        # Try to create the PVC. If it already exists or you lack permission,
+        # this step will not fail the whole workflow.
+        cat <<EOF | oc create -f - -n "${OPENSHIFT_NAMESPACE}" || echo "PVC may already exist or you may not have permission to create it."
+        apiVersion: v1
+        kind: PersistentVolumeClaim
+        metadata:
+          name: ${PVC_NAME}
+          namespace: ${OPENSHIFT_NAMESPACE}
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: ${PVC_SIZE}
+        EOF
+
+        # Optionally set storageClassName if provided (this may still require extra RBAC)
+        if [ -n "${PVC_STORAGE_CLASS}" ]; then
+          oc patch pvc "${PVC_NAME}" -n "${OPENSHIFT_NAMESPACE}" \
+            --type merge -p "{\"spec\": {\"storageClassName\": \"${PVC_STORAGE_CLASS}\"}}" \
+            || echo "Could not patch storageClassName; check permissions."
+        fi
+
     # This step should create a deployment, service, and route to run your app and expose it to the internet.
     # https://github.com/redhat-actions/oc-new-app#readme
     - name: Create and expose app
@@ -217,6 +254,18 @@ jobs:
         image: ${{ steps.push-image.outputs.registry-path }}
         namespace: ${{ env.OPENSHIFT_NAMESPACE }}
         port: ${{ env.APP_PORT }}
+
+    # === MOUNT PVC INTO DEPLOYMENT ===
+    - name: Mount PVC into deployment
+      run: |
+        PVC_NAME="${APP_NAME}-data-pvc"
+        oc set volume deployment/${APP_NAME} \
+          -n ${OPENSHIFT_NAMESPACE} \
+          --add \
+          --name=${PVC_NAME}-vol \
+          --type=persistentVolumeClaim \
+          --claim-name=${PVC_NAME} \
+          --mount-path=${PVC_MOUNT_PATH} || echo "Could not set volume; check permissions and PVC existence."
 
     - name: Patch route to use TLS edge termination
       run: |
